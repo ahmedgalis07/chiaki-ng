@@ -304,24 +304,26 @@ static MunitResult test_takion_send_after_receive_error(const MunitParameter par
 	munit_assert_int(chiaki_cond_timedwait_pred(&test.cond, &test.mutex, 5000, takion_teardown_test_connected, &test), ==, CHIAKI_ERR_SUCCESS);
 	chiaki_mutex_unlock(&test.mutex);
 
-	// An empty datagram makes recv() return 0, so the Takion receive loop ends with an error
+	// A zero-length UDP datagram is an isolated receive error; Takion should stay active.
 	munit_assert_int(sendto(peer, buf, 0, 0, (struct sockaddr *)&client_addr, client_addr_len), ==, 0);
 
 	chiaki_mutex_lock(&test.mutex);
-	munit_assert_int(chiaki_cond_timedwait_pred(&test.cond, &test.mutex, 5000, takion_teardown_test_disconnected, &test), ==, CHIAKI_ERR_SUCCESS);
+	munit_assert_int(chiaki_cond_timedwait_pred(&test.cond, &test.mutex, 150, takion_teardown_test_disconnected, &test), ==, CHIAKI_ERR_TIMEOUT);
 	chiaki_mutex_unlock(&test.mutex);
 
-	// The send buffer has been finalized now, but the socket is still open
 	uint8_t msg[8] = { 0 };
 	ChiakiErrorCode err = chiaki_takion_send_message_data(&test.takion, 1, 1, msg, sizeof(msg), NULL);
+	munit_assert_int(err, ==, CHIAKI_ERR_SUCCESS);
 
 	chiaki_takion_close(&test.takion);
+	chiaki_mutex_lock(&test.mutex);
+	munit_assert_true(test.disconnected);
+	chiaki_mutex_unlock(&test.mutex);
 	CHIAKI_SOCKET_CLOSE(test.takion.sock);
 	CHIAKI_SOCKET_CLOSE(peer);
 	chiaki_cond_fini(&test.cond);
 	chiaki_mutex_fini(&test.mutex);
 
-	munit_assert_int(err, ==, CHIAKI_ERR_DISCONNECTED);
 	return MUNIT_OK;
 #endif
 }

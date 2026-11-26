@@ -26,5 +26,6 @@ In order to utilize hardware decoding, necessary VA-API component needs to be in
 ## Windows
 
 Windows support is reduced to the absolute minimum for maintainability.
-Official Windows builds are done on AppVeyor within MSYS2 using this script, which can also work as a template for building locally: [scripts/appveyor.sh](../scripts/appveyor.sh).
-Other methods of building may work, but will not be officially supported.
+Official Windows builds use AppVeyor with the Visual Studio 2019 x64 toolchain, invoked from an MSYS2 shell. The build script configures CMake with Ninja and `cl` (`-DCMAKE_C_COMPILER=cl`, `-DCMAKE_C_FLAGS="-we4013"`); it builds FFmpeg with the MSVC toolchain, enables D3D11VA and DXVA2 H.264/HEVC acceleration, and runs the unit tests. On Intel graphics such as the UHD 620, Windows auto-selection prefers D3D11VA, retries DXVA2 if D3D11VA initialization fails, and retains software decoding as the final fallback. See [scripts/appveyor-win.sh](../scripts/appveyor-win.sh) for the complete dependency setup and build commands.
+
+Other methods of building, including MinGW, may work but are not officially supported.

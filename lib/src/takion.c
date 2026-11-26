@@ -55,6 +55,8 @@
 #define TAKION_EXPECT_TIMEOUT_MS 5000
 
 #define MAX_CONNECT_RESEND_TRIES 3
+#define TAKION_RECV_ERROR_RETRY_INTERVAL_MS 50
+#define TAKION_RECV_ERROR_GRACE_MS 10000
 /**
  * Base type of Takion packets. Lower nibble of the first byte in datagrams.
  */
@@ -183,11 +185,20 @@ static ChiakiErrorCode takion_parse_message(ChiakiTakion *takion, uint8_t *buf, 
 static void takion_write_message_header(uint8_t *buf, uint32_t tag, uint64_t key_pos, uint8_t chunk_type, uint8_t chunk_flags, size_t payload_data_size);
 static ChiakiErrorCode takion_send_message_init(ChiakiTakion *takion, TakionMessagePayloadInit *payload);
 static ChiakiErrorCode takion_send_message_cookie(ChiakiTakion *takion, uint8_t *cookie);
-static ChiakiErrorCode takion_recv(ChiakiTakion *takion, uint8_t *buf, size_t *buf_size, uint64_t timeout_ms);
+static ChiakiErrorCode takion_recv(ChiakiTakion *takion, uint8_t *buf, size_t *buf_size, uint64_t timeout_ms, bool log_errors);
 static ChiakiErrorCode takion_recv_message_init_ack(ChiakiTakion *takion, TakionMessagePayloadInitAck *payload);
 static ChiakiErrorCode takion_recv_message_cookie_ack(ChiakiTakion *takion);
 static void takion_handle_packet_av(ChiakiTakion *takion, uint8_t base_type, uint8_t *buf, size_t buf_size);
 static ChiakiErrorCode takion_read_extra_sock_messages(ChiakiTakion *takion);
+
+static unsigned int takion_sockaddr_port(const struct sockaddr *sa)
+{
+	if(sa->sa_family == AF_INET)
+		return ntohs(((const struct sockaddr_in *)sa)->sin_port);
+	if(sa->sa_family == AF_INET6)
+		return ntohs(((const struct sockaddr_in6 *)sa)->sin6_port);
+	return 0;
+}
 
 CHIAKI_EXPORT ChiakiErrorCode chiaki_takion_connect(ChiakiTakion *takion, ChiakiTakionConnectInfo *info, chiaki_socket_t *sock)
 {
@@ -345,7 +356,8 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_takion_connect(ChiakiTakion *takion, Chiaki
 		takion->sock = socket(info->sa->sa_family, SOCK_DGRAM, IPPROTO_UDP);
 		if(CHIAKI_SOCKET_IS_INVALID(takion->sock))
 		{
-			CHIAKI_LOGE(takion->log, "Takion failed to create socket");
+			CHIAKI_LOGE(takion->log, "Takion failed to create UDP socket for port %u: " CHIAKI_SOCKET_ERROR_FMT,
+					takion_sockaddr_port(info->sa), CHIAKI_SOCKET_ERROR_VALUE);
 			ret = CHIAKI_ERR_NETWORK;
 			goto error_pipe;
 		}
@@ -430,7 +442,8 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_takion_connect(ChiakiTakion *takion, Chiaki
 		r = connect(takion->sock, info->sa, info->sa_len);
 		if(r < 0)
 		{
-			CHIAKI_LOGE(takion->log, "Takion failed to connect: " CHIAKI_SOCKET_ERROR_FMT, CHIAKI_SOCKET_ERROR_VALUE);
+			CHIAKI_LOGE(takion->log, "Takion UDP socket connect to port %u failed: " CHIAKI_SOCKET_ERROR_FMT,
+					takion_sockaddr_port(info->sa), CHIAKI_SOCKET_ERROR_VALUE);
 			ret = CHIAKI_ERR_NETWORK;
 			goto error_sock;
 		}
@@ -1128,6 +1141,8 @@ static void *takion_thread_func(void *user)
 	}
 
 	bool crypt_available = takion->gkcrypt_remote ? true : false;
+	uint64_t recv_error_since_ms = 0;
+	bool recv_error_recovering = false;
 
 	while(true)
 	{
@@ -1181,7 +1196,7 @@ static void *takion_thread_func(void *user)
 			takion_av_queues_flush_with_timeout(takion);
 			continue;
 		}
-		ChiakiErrorCode err = takion_recv(takion, buf, &received_size, recv_timeout_ms);
+		ChiakiErrorCode err = takion_recv(takion, buf, &received_size, recv_timeout_ms, false);
 		if(err != CHIAKI_ERR_SUCCESS)
 		{
 			free(buf);
@@ -1190,8 +1205,29 @@ static void *takion_thread_func(void *user)
 				takion_av_queues_flush_with_timeout(takion);
 				continue;
 			}
+			if(err == CHIAKI_ERR_NETWORK || err == CHIAKI_ERR_UNKNOWN)
+			{
+				uint64_t now_ms = chiaki_time_now_monotonic_ms();
+				if(!recv_error_recovering)
+				{
+					recv_error_since_ms = now_ms;
+					recv_error_recovering = true;
+					CHIAKI_LOGW(takion->log, "Takion receive failed with socket error " CHIAKI_SOCKET_ERROR_FMT
+							"; retrying for up to %u ms", CHIAKI_SOCKET_ERROR_VALUE, TAKION_RECV_ERROR_GRACE_MS);
+				}
+				if(now_ms - recv_error_since_ms < TAKION_RECV_ERROR_GRACE_MS)
+				{
+					ChiakiErrorCode sleep_err = chiaki_stop_pipe_sleep(&takion->stop_pipe, TAKION_RECV_ERROR_RETRY_INTERVAL_MS);
+					if(sleep_err == CHIAKI_ERR_CANCELED)
+						break;
+					continue;
+				}
+				CHIAKI_LOGE(takion->log, "Takion receive socket error persisted for %u ms; disconnecting",
+						TAKION_RECV_ERROR_GRACE_MS);
+			}
 			break;
 		}
+		recv_error_recovering = false;
 		uint8_t *resized_buf = realloc(buf, received_size);
 		if(!resized_buf)
 		{
@@ -1234,14 +1270,15 @@ beach:
 	return NULL;
 }
 
-static ChiakiErrorCode takion_recv(ChiakiTakion *takion, uint8_t *buf, size_t *buf_size, uint64_t timeout_ms)
+static ChiakiErrorCode takion_recv(ChiakiTakion *takion, uint8_t *buf, size_t *buf_size, uint64_t timeout_ms, bool log_errors)
 {
 	ChiakiErrorCode err = chiaki_stop_pipe_select_single(&takion->stop_pipe, takion->sock, false, timeout_ms);
 	if(err == CHIAKI_ERR_TIMEOUT || err == CHIAKI_ERR_CANCELED)
 		return err;
 	if(err != CHIAKI_ERR_SUCCESS)
 	{
-		CHIAKI_LOGE(takion->log, "Takion select failed: " CHIAKI_SOCKET_ERROR_FMT, CHIAKI_SOCKET_ERROR_VALUE);
+		if(log_errors)
+			CHIAKI_LOGE(takion->log, "Takion select failed: " CHIAKI_SOCKET_ERROR_FMT, CHIAKI_SOCKET_ERROR_VALUE);
 		return err;
 	}
 
@@ -1249,9 +1286,15 @@ static ChiakiErrorCode takion_recv(ChiakiTakion *takion, uint8_t *buf, size_t *b
 	if(received_sz <= 0)
 	{
 		if(received_sz < 0)
-			CHIAKI_LOGE(takion->log, "Takion recv failed: " CHIAKI_SOCKET_ERROR_FMT, CHIAKI_SOCKET_ERROR_VALUE);
+		{
+			if(log_errors)
+				CHIAKI_LOGE(takion->log, "Takion recv failed: " CHIAKI_SOCKET_ERROR_FMT, CHIAKI_SOCKET_ERROR_VALUE);
+		}
 		else
-			CHIAKI_LOGE(takion->log, "Takion recv returned 0");
+		{
+			if(log_errors)
+				CHIAKI_LOGE(takion->log, "Takion recv returned 0");
+		}
 		return CHIAKI_ERR_NETWORK;
 	}
 	*buf_size = (size_t)received_sz;
@@ -1581,7 +1624,7 @@ static ChiakiErrorCode takion_recv_message_init_ack(ChiakiTakion *takion, Takion
 {
 	uint8_t message[1 + TAKION_MESSAGE_HEADER_SIZE + 0x10 + TAKION_COOKIE_SIZE];
 	size_t received_size = sizeof(message);
-	ChiakiErrorCode err = takion_recv(takion, message, &received_size, TAKION_EXPECT_TIMEOUT_MS);
+	ChiakiErrorCode err = takion_recv(takion, message, &received_size, TAKION_EXPECT_TIMEOUT_MS, true);
 	if(err != CHIAKI_ERR_SUCCESS)
 		return err;
 
@@ -1628,14 +1671,14 @@ static ChiakiErrorCode takion_recv_message_cookie_ack(ChiakiTakion *takion)
 {
 	uint8_t message[1 + TAKION_MESSAGE_HEADER_SIZE];
 	size_t received_size = sizeof(message);
-	ChiakiErrorCode err = takion_recv(takion, message, &received_size, TAKION_EXPECT_TIMEOUT_MS);
+	ChiakiErrorCode err = takion_recv(takion, message, &received_size, TAKION_EXPECT_TIMEOUT_MS, true);
 	if(err != CHIAKI_ERR_SUCCESS)
 		return err;
 
 	if(message[0xd] == TAKION_CHUNK_TYPE_INIT_ACK)
 	{
 		CHIAKI_LOGI(takion->log, "Received second init ack, looking for cookie ack in next message");
-		err = takion_recv(takion, message, &received_size, TAKION_EXPECT_TIMEOUT_MS);
+		err = takion_recv(takion, message, &received_size, TAKION_EXPECT_TIMEOUT_MS, true);
 		if(err != CHIAKI_ERR_SUCCESS)
 			return err;
 	}

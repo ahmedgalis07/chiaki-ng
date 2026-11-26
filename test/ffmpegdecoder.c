@@ -161,6 +161,16 @@ static MunitResult test_duration_120fps(const MunitParameter params[], void *use
 	return MUNIT_OK;
 }
 
+static MunitResult test_hw_decoder_init_falls_back_to_software(const MunitParameter params[], void *user)
+{
+	ChiakiFfmpegDecoder decoder = { 0 };
+	munit_assert_int(chiaki_ffmpeg_decoder_init(&decoder, NULL, CHIAKI_CODEC_H264, 60,
+			"invalid-hw-device", NULL, NULL, NULL), ==, CHIAKI_ERR_SUCCESS);
+	munit_assert_int(chiaki_ffmpeg_decoder_get_pixel_format(&decoder), ==, AV_PIX_FMT_YUV420P);
+	chiaki_ffmpeg_decoder_fini(&decoder);
+	return MUNIT_OK;
+}
+
 MunitTest tests_ffmpegdecoder[] = {
 	{
 		"/pts_from_best_effort",
@@ -195,6 +205,11 @@ MunitTest tests_ffmpegdecoder[] = {
 	{
 		"/duration_120fps",
 		test_duration_120fps,
+		NULL, NULL, MUNIT_TEST_OPTION_NONE, NULL
+	},
+	{
+		"/hw_decoder_init_falls_back_to_software",
+		test_hw_decoder_init_falls_back_to_software,
 		NULL, NULL, MUNIT_TEST_OPTION_NONE, NULL
 	},
 	{ NULL, NULL, NULL, NULL, MUNIT_TEST_OPTION_NONE, NULL }

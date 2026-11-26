@@ -4,6 +4,7 @@
 #include <libavcodec/avcodec.h>
 #include <libavutil/pixdesc.h>
 #include <math.h>
+#include <string.h>
 
 static enum AVCodecID chiaki_codec_av_codec_id(ChiakiCodec codec)
 {
@@ -25,6 +26,39 @@ static double chiaki_ffmpeg_decoder_default_frame_duration_us(unsigned int max_f
 	return 1000000.0 / fps;
 }
 
+static bool chiaki_ffmpeg_decoder_fallback_to_software(ChiakiFfmpegDecoder *decoder)
+{
+	if(!decoder->hw_device_ctx)
+		return false;
+
+	AVCodecContext *codec_context = avcodec_alloc_context3(decoder->av_codec);
+	if(!codec_context)
+	{
+		CHIAKI_LOGE(decoder->log, "Failed to allocate software codec context");
+		return false;
+	}
+
+	codec_context->framerate = decoder->synthetic_framerate;
+	codec_context->pkt_timebase = decoder->synthetic_time_base;
+	codec_context->time_base = decoder->synthetic_time_base;
+	int r = avcodec_open2(codec_context, decoder->av_codec, NULL);
+	if(r < 0)
+	{
+		char errbuf[128];
+		av_make_error_string(errbuf, sizeof(errbuf), r);
+		CHIAKI_LOGE(decoder->log, "Failed to open software decoder: %s", errbuf);
+		avcodec_free_context(&codec_context);
+		return false;
+	}
+
+	avcodec_free_context(&decoder->codec_context);
+	decoder->codec_context = codec_context;
+	av_buffer_unref(&decoder->hw_device_ctx);
+	decoder->hw_pix_fmt = AV_PIX_FMT_NONE;
+	CHIAKI_LOGW(decoder->log, "Hardware decoder failed; continuing with software decoding");
+	return true;
+}
+
 CHIAKI_EXPORT ChiakiErrorCode chiaki_ffmpeg_decoder_init(ChiakiFfmpegDecoder *decoder, ChiakiLog *log,
 		ChiakiCodec codec, unsigned int max_fps, const char *hw_decoder_name, AVBufferRef *hw_device_ctx,
 		ChiakiFfmpegFrameAvailable frame_available_cb, void *frame_available_cb_user)
@@ -36,6 +70,8 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_ffmpeg_decoder_init(ChiakiFfmpegDecoder *de
 	decoder->log = log;
 	decoder->frame_available_cb = frame_available_cb;
 	decoder->frame_available_cb_user = frame_available_cb_user;
+	decoder->av_codec = NULL;
+	decoder->codec_context = NULL;
 	decoder->hdr_enabled = codec == CHIAKI_CODEC_H265_HDR;
 	decoder->frames_lost = 0;
 	decoder->frame_recovered = false;
@@ -58,14 +94,14 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_ffmpeg_decoder_init(ChiakiFfmpegDecoder *de
 	if(!decoder->av_codec)
 	{
 		CHIAKI_LOGE(log, "%s Codec not available", chiaki_codec_name(codec));
-		goto error_mutex;
+		goto error_codec_context;
 	}
 
 	decoder->codec_context = avcodec_alloc_context3(decoder->av_codec);
 	if(!decoder->codec_context)
 	{
 		CHIAKI_LOGE(log, "Failed to alloc codec context");
-		goto error_mutex;
+		goto error_codec_context;
 	}
 
 	if(hw_decoder_name)
@@ -117,9 +153,20 @@ error_codec_context:
 	if(decoder->hw_device_ctx)
 		av_buffer_unref(&decoder->hw_device_ctx);
 	avcodec_free_context(&decoder->codec_context);
-error_mutex:
 	chiaki_mutex_unlock(&decoder->mutex);
 	chiaki_mutex_fini(&decoder->mutex);
+	if(hw_decoder_name)
+	{
+		if(strcmp(hw_decoder_name, "d3d11va") == 0)
+		{
+			CHIAKI_LOGW(log, "D3D11VA initialization failed; retrying with DXVA2");
+			return chiaki_ffmpeg_decoder_init(decoder, log, codec, max_fps, "dxva2", NULL,
+					frame_available_cb, frame_available_cb_user);
+		}
+		CHIAKI_LOGW(log, "Hardware decoder \"%s\" failed to initialize; retrying with software decoding", hw_decoder_name);
+		return chiaki_ffmpeg_decoder_init(decoder, log, codec, max_fps, NULL, NULL,
+				frame_available_cb, frame_available_cb_user);
+	}
 	return CHIAKI_ERR_UNKNOWN;
 }
 
@@ -188,6 +235,13 @@ CHIAKI_EXPORT bool chiaki_ffmpeg_decoder_video_sample_cb(uint8_t *buf, size_t bu
 		decoder->synthetic_packet_pts += synthetic_duration_pts * (int64_t)frames_lost;
 
 	AVPacket *packet = av_packet_alloc();
+	if(!packet)
+	{
+		CHIAKI_LOGE(decoder->log, "Failed to allocate AVPacket");
+		avcodec_flush_buffers(decoder->codec_context);
+		chiaki_mutex_unlock(&decoder->mutex);
+		return false;
+	}
 	packet->data = buf;
 	packet->size = buf_size;
 	packet->pts = decoder->synthetic_packet_pts;
@@ -216,6 +270,8 @@ send_packet:
 			if(r != 0)
 			{
 				CHIAKI_LOGE(decoder->log, "Failed to pull frame from full codec buffer");
+				if(!chiaki_ffmpeg_decoder_fallback_to_software(decoder))
+					avcodec_flush_buffers(decoder->codec_context);
 				goto hell;
 			}
 			decoder->frames_lost++;
@@ -226,6 +282,8 @@ send_packet:
 			char errbuf[128];
 			av_make_error_string(errbuf, sizeof(errbuf), r);
 			CHIAKI_LOGE(decoder->log, "Failed to push frame: %s", errbuf);
+			if(!chiaki_ffmpeg_decoder_fallback_to_software(decoder))
+				avcodec_flush_buffers(decoder->codec_context);
 			goto hell;
 		}
 	}
@@ -265,8 +323,14 @@ CHIAKI_EXPORT ChiakiFfmpegFrame chiaki_ffmpeg_decoder_pull_frame(ChiakiFfmpegDec
 		int r = avcodec_receive_frame(decoder->codec_context, frame);
 		if(r)
 		{
-			if(r != AVERROR(EAGAIN))
-				CHIAKI_LOGE(decoder->log, "Decoding with FFMPEG failed");
+			if(r != AVERROR(EAGAIN) && r != AVERROR_EOF)
+			{
+				char errbuf[128];
+				av_make_error_string(errbuf, sizeof(errbuf), r);
+				CHIAKI_LOGE(decoder->log, "Decoding with FFMPEG failed: %s", errbuf);
+				if(!chiaki_ffmpeg_decoder_fallback_to_software(decoder))
+					avcodec_flush_buffers(decoder->codec_context);
+			}
 			av_frame_free(&frame);
 			frame = frame_last;
 			break;

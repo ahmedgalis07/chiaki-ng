@@ -16,7 +16,9 @@ cd ..
 
 export PATH="$PWD/ninja:$PWD/yasm:/c/Qt/5.12/msvc2017_64/bin:$PATH"
 
-scripts/build-ffmpeg.sh . --target-os=win64 --arch=x86_64 --toolchain=msvc
+scripts/build-ffmpeg.sh . --target-os=win64 --arch=x86_64 --toolchain=msvc \
+	--enable-hwaccel=h264_d3d11va --enable-hwaccel=hevc_d3d11va \
+	--enable-hwaccel=h264_dxva2 --enable-hwaccel=hevc_dxva2
 
 git clone https://github.com/xiph/opus.git && cd opus && git checkout ad8fe90db79b7d2a135e3dfd2ed6631b0c5662ab
 mkdir build && cd build

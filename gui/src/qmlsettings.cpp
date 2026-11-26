@@ -1693,6 +1693,7 @@ QStringList QmlSettings::availableDecoders() const
         "videotoolbox",
 #elif defined(Q_OS_WIN)
         "d3d11va",
+        "dxva2",
         "cuda",
 #endif
     };

@@ -10,6 +10,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
+#include <stdarg.h>
 #include <stdbool.h>
 #include <errno.h>
 #include <assert.h>
@@ -35,6 +36,24 @@
 static void *session_thread_func(void *arg);
 static void regist_cb(ChiakiRegistEvent *event, void *user);
 static ChiakiErrorCode session_thread_request_session(ChiakiSession *session, ChiakiTarget *target_out);
+
+static void session_set_quit_reason_string(ChiakiSession *session, const char *format, ...)
+{
+	char reason[512];
+	va_list args;
+	va_start(args, format);
+	vsnprintf(reason, sizeof(reason), format, args);
+	va_end(args);
+
+	char *reason_copy = strdup(reason);
+	if(!reason_copy)
+	{
+		CHIAKI_LOGE(session->log, "Failed to allocate session quit diagnostics");
+		return;
+	}
+	free(session->quit_reason_str);
+	session->quit_reason_str = reason_copy;
+}
 
 const char *chiaki_rp_application_reason_string(uint32_t reason)
 {
@@ -496,7 +515,14 @@ static void *session_thread_func(void *arg)
 		err = session_thread_request_session(session, &server_target);
 	}
 	else if(err != CHIAKI_ERR_SUCCESS)
+	{
+		if(session->rudp)
+			session_set_quit_reason_string(session, "PSN RUDP session request failed; see the session log for the socket error and hole-punch diagnostics.");
+		else
+			session_set_quit_reason_string(session, "Session request to console TCP port 9295 failed (%s). See the session log for the failure stage; if it is a socket error, check firewall/NAT reachability.",
+					chiaki_error_string(err));
 		QUIT(quit);
+	}
 
 	if(err == CHIAKI_ERR_VERSION_MISMATCH && !chiaki_target_is_unknown(server_target))
 	{
@@ -508,7 +534,14 @@ static void *session_thread_func(void *arg)
 		QUIT(quit);
 
 	if(err != CHIAKI_ERR_SUCCESS)
+	{
+		if(session->rudp)
+			session_set_quit_reason_string(session, "PSN RUDP session request failed; see the session log for the socket error and hole-punch diagnostics.");
+		else
+			session_set_quit_reason_string(session, "Session request to console TCP port 9295 failed (%s). See the session log for the failure stage; if it is a socket error, check firewall/NAT reachability.",
+					chiaki_error_string(err));
 		QUIT(quit);
+	}
 
 	CHIAKI_LOGI(session->log, "Session request successful");
 
@@ -612,6 +645,9 @@ ctrl_failed:
 		CHIAKI_LOGE(session->log, "Ctrl has failed, shutting down");
 		if(session->quit_reason == CHIAKI_QUIT_REASON_NONE)
 			session->quit_reason = CHIAKI_QUIT_REASON_CTRL_UNKNOWN;
+		if(session->quit_reason == CHIAKI_QUIT_REASON_CTRL_CONNECT_FAILED
+				|| session->quit_reason == CHIAKI_QUIT_REASON_CTRL_CONNECTION_REFUSED)
+			session_set_quit_reason_string(session, "TCP control connection to console port 9295 failed; check console reachability and firewall/NAT rules. See the session log for the socket error.");
 		QUIT(quit_ctrl);
 	}
 
@@ -694,6 +730,10 @@ ctrl_failed:
 	{
 		CHIAKI_LOGE(session->log, "StreamConnection run failed");
 		session->quit_reason = CHIAKI_QUIT_REASON_STREAM_CONNECTION_UNKNOWN;
+		if(session->rudp)
+			session_set_quit_reason_string(session, "Negotiated PSN UDP stream connection failed; see the session log for the socket error and hole-punch diagnostics.");
+		else
+			session_set_quit_reason_string(session, "UDP stream connection to console port 9296 failed; check console reachability and firewall/NAT rules. See the session log for the socket error.");
 	}
 	else
 	{
@@ -817,11 +857,8 @@ static ChiakiErrorCode session_thread_request_session(ChiakiSession *session, Ch
 			session_sock = socket(ai->ai_family, SOCK_STREAM, 0);
 			if(CHIAKI_SOCKET_IS_INVALID(session_sock))
 			{
-#ifdef _WIN32
-				CHIAKI_LOGE(session->log, "Failed to create socket to request session");
-#else
-				CHIAKI_LOGE(session->log, "Failed to create socket to request session: %s", strerror(errno));
-#endif
+				CHIAKI_LOGE(session->log, "Failed to create TCP socket for console port %u: " CHIAKI_SOCKET_ERROR_FMT,
+						(unsigned int)SESSION_PORT, CHIAKI_SOCKET_ERROR_VALUE);
 				free(sa);
 				continue;
 			}

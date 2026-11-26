@@ -1021,6 +1021,13 @@ void QmlBackend::createSession(const StreamSessionConnectInfo &connect_info)
             session_info.hw_decoder = "d3d11va";
             fallbackApplied = true;
         }
+        else
+        if (availableDecoders.contains("dxva2"))
+        {
+            qCInfo(chiakiGui) << "Renderer backend is OpenGL, falling back from vulkan decoder to dxva2";
+            session_info.hw_decoder = "dxva2";
+            fallbackApplied = true;
+        }
 #elif defined(Q_OS_MACOS)
         if (availableDecoders.contains("videotoolbox"))
         {
@@ -1055,12 +1062,7 @@ void QmlBackend::createSession(const StreamSessionConnectInfo &connect_info)
             session_info.hw_decoder = "vaapi";
         }
 #elif defined(Q_OS_WIN)
-        if(!use_opengl_renderer && availableDecoders.contains("vulkan"))
-        {
-            qCInfo(chiakiGui) << "Auto hw decoder selecting vulkan";
-            session_info.hw_decoder = "vulkan";
-        }
-        else if(prefer_cuda)
+        if(prefer_cuda)
         {
             qCInfo(chiakiGui) << "Auto hw decoder selecting cuda";
             session_info.hw_decoder = "cuda";
@@ -1069,6 +1071,16 @@ void QmlBackend::createSession(const StreamSessionConnectInfo &connect_info)
         {
             qCInfo(chiakiGui) << "Auto hw decoder selecting d3d11va";
             session_info.hw_decoder = "d3d11va";
+        }
+        else if(availableDecoders.contains("dxva2"))
+        {
+            qCInfo(chiakiGui) << "Auto hw decoder selecting dxva2";
+            session_info.hw_decoder = "dxva2";
+        }
+        else if(!use_opengl_renderer && availableDecoders.contains("vulkan"))
+        {
+            qCInfo(chiakiGui) << "Auto hw decoder selecting vulkan";
+            session_info.hw_decoder = "vulkan";
         }
 #elif defined(Q_OS_MACOS)
         if(availableDecoders.contains("videotoolbox"))
@@ -1106,6 +1118,11 @@ void QmlBackend::createSession(const StreamSessionConnectInfo &connect_info)
             {
                 qCInfo(chiakiGui) << "Falling back to d3d11va";
                 session_info.hw_decoder = "d3d11va";
+            }
+            else if(availableDecoders.contains("dxva2"))
+            {
+                qCInfo(chiakiGui) << "Falling back to dxva2";
+                session_info.hw_decoder = "dxva2";
             }
 #endif
         }

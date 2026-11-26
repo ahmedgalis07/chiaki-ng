@@ -364,7 +364,8 @@ static ChiakiErrorCode ctrl_connect_tcp(ChiakiCtrl *ctrl)
 	if(CHIAKI_SOCKET_IS_INVALID(sock))
 	{
 		free(sa);
-		CHIAKI_LOGE(session->log, "Session ctrl socket creation failed.");
+		CHIAKI_LOGE(session->log, "Failed to create TCP control socket for console port %d: " CHIAKI_SOCKET_ERROR_FMT,
+				SESSION_CTRL_PORT, CHIAKI_SOCKET_ERROR_VALUE);
 		ctrl_failed(ctrl, CHIAKI_QUIT_REASON_CTRL_UNKNOWN);
 		return CHIAKI_ERR_NETWORK;
 	}
@@ -399,7 +400,8 @@ static ChiakiErrorCode ctrl_connect_tcp(ChiakiCtrl *ctrl)
 		}
 		else
 		{
-			CHIAKI_LOGE(session->log, "Ctrl connect failed: %s", chiaki_error_string(err));
+			CHIAKI_LOGE(session->log, "Ctrl TCP connect to %s:%d failed: %s",
+					session->connect_info.hostname, SESSION_CTRL_PORT, chiaki_error_string(err));
 			ChiakiQuitReason quit_reason = err == CHIAKI_ERR_CONNECTION_REFUSED ? CHIAKI_QUIT_REASON_CTRL_CONNECTION_REFUSED : CHIAKI_QUIT_REASON_CTRL_UNKNOWN;
 			ctrl_failed(ctrl, quit_reason);
 			if(!CHIAKI_SOCKET_IS_INVALID(sock))

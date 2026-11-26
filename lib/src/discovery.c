@@ -9,7 +9,6 @@
 #include <string.h>
 #include <stdio.h>
 #include <fcntl.h>
-#include <errno.h>
 
 #ifdef _WIN32
 #include <winsock2.h>
@@ -148,12 +147,15 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_discovery_init(ChiakiDiscovery *discovery, 
 	discovery->socket = socket(family, SOCK_DGRAM, IPPROTO_UDP);
 	if(CHIAKI_SOCKET_IS_INVALID(discovery->socket))
 	{
-		CHIAKI_LOGE(discovery->log, "Discovery failed to create socket");
+		CHIAKI_LOGE(discovery->log, "Discovery failed to create UDP socket for local ports %u-%u: " CHIAKI_SOCKET_ERROR_FMT,
+				(unsigned int)CHIAKI_DISCOVERY_PORT_LOCAL_MIN, (unsigned int)CHIAKI_DISCOVERY_PORT_LOCAL_MAX,
+				CHIAKI_SOCKET_ERROR_VALUE);
 		return CHIAKI_ERR_NETWORK;
 	}
 
 	// First try CHIAKI_DISCOVERY_PORT_LOCAL_MIN..<MAX, then 0 (random)
 	uint16_t port = CHIAKI_DISCOVERY_PORT_LOCAL_MIN;
+	uint16_t attempted_port = port;
 	int r;
 	while(true)
 	{
@@ -182,26 +184,28 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_discovery_init(ChiakiDiscovery *discovery, 
 			len = sizeof(struct sockaddr_in);
 		}
 
+		attempted_port = port;
 		r = bind(discovery->socket, (struct sockaddr *)&discovery->local_addr, len);
 		if(r >= 0 || !port)
 			break;
+		CHIAKI_LOGW(discovery->log, "Discovery failed to bind local UDP port %u: " CHIAKI_SOCKET_ERROR_FMT,
+				(unsigned int)attempted_port, CHIAKI_SOCKET_ERROR_VALUE);
 		if(port == CHIAKI_DISCOVERY_PORT_LOCAL_MAX)
 		{
 			port = 0;
-			CHIAKI_LOGI(discovery->log, "Discovery failed to bind port %u, trying random",
-					(unsigned int)port);
+			CHIAKI_LOGI(discovery->log, "Discovery failed to bind local UDP ports %u-%u, trying a random port",
+					CHIAKI_DISCOVERY_PORT_LOCAL_MIN, CHIAKI_DISCOVERY_PORT_LOCAL_MAX);
 		}
 		else
 		{
-			port++;
-			CHIAKI_LOGI(discovery->log, "Discovery failed to bind port %u, trying one higher",
-					(unsigned int)port);
+			port = (uint16_t)(port + 1);
 		}
 	}
 
 	if(r < 0)
 	{
-		CHIAKI_LOGE(discovery->log, "Discovery failed to bind");
+		CHIAKI_LOGE(discovery->log, "Discovery failed to bind local UDP port %u: " CHIAKI_SOCKET_ERROR_FMT,
+				(unsigned int)attempted_port, CHIAKI_SOCKET_ERROR_VALUE);
 		if(!CHIAKI_SOCKET_IS_INVALID(discovery->socket))
 		{
 			CHIAKI_SOCKET_CLOSE(discovery->socket);
@@ -249,9 +253,13 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_discovery_send(ChiakiDiscovery *discovery, 
 	// CHIAKI_LOGV(discovery->log, "Discovery sending:");
 	// chiaki_log_hexdump(discovery->log, CHIAKI_LOG_VERBOSE, (const uint8_t *)buf, (size_t)len + 1);
 	int rc = sendto_broadcast(discovery->log, discovery->socket, buf, (size_t)len + 1, 0, addr, addr_size);
-	if(rc < 0 && addr->sa_family == AF_INET)
+	if(rc < 0)
 	{
-		CHIAKI_LOGE(discovery->log, "Discovery failed to send: %s", strerror(errno));
+		uint16_t port = addr->sa_family == AF_INET
+			? ntohs(((struct sockaddr_in *)addr)->sin_port)
+			: ntohs(((struct sockaddr_in6 *)addr)->sin6_port);
+		CHIAKI_LOGE(discovery->log, "Discovery UDP send to port %u failed: " CHIAKI_SOCKET_ERROR_FMT,
+				(unsigned int)port, CHIAKI_SOCKET_ERROR_VALUE);
 		return CHIAKI_ERR_NETWORK;
 	}
 
