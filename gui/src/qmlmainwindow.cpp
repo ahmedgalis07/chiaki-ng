@@ -4834,7 +4834,12 @@ void QmlMainWindow::doneOpenGLContextCurrent()
 
 void QmlMainWindow::init(Settings *settings, bool exit_app_on_stream_exit)
 {
+#if defined(Q_OS_WIN)
+    bypass_frame_queue = true;
+    qCInfo(chiakiGui) << "Windows stream presentation uses latest-frame direct mapping";
+#else
     bypass_frame_queue = settings->GetDirectFrameMapping();
+#endif
     render_backend = settings->GetRenderBackend();
     setSurfaceType(render_backend == RenderBackend::Vulkan ? QWindow::VulkanSurface : QWindow::OpenGLSurface);
     qparams = {};
@@ -4848,8 +4853,8 @@ void QmlMainWindow::init(Settings *settings, bool exit_app_on_stream_exit)
         format.setAlphaBufferSize(8);
         format.setDepthBufferSize(24);
         format.setStencilBufferSize(8);
-        format.setSwapInterval(settings->GetVSyncEnabled() ? 1 : 0);
-        present_vsync_enabled = settings->GetVSyncEnabled();
+        format.setSwapInterval(0);
+        present_vsync_enabled = false;
 #if defined(Q_OS_MACOS)
         // macOS only exposes modern OpenGL as a core profile.
         if (format.majorVersion() < 4) {

@@ -41,6 +41,7 @@ static bool chiaki_ffmpeg_decoder_fallback_to_software(ChiakiFfmpegDecoder *deco
 	codec_context->framerate = decoder->synthetic_framerate;
 	codec_context->pkt_timebase = decoder->synthetic_time_base;
 	codec_context->time_base = decoder->synthetic_time_base;
+	codec_context->flags |= AV_CODEC_FLAG_LOW_DELAY;
 	int r = avcodec_open2(codec_context, decoder->av_codec, NULL);
 	if(r < 0)
 	{
@@ -103,6 +104,7 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_ffmpeg_decoder_init(ChiakiFfmpegDecoder *de
 		CHIAKI_LOGE(log, "Failed to alloc codec context");
 		goto error_codec_context;
 	}
+	decoder->codec_context->flags |= AV_CODEC_FLAG_LOW_DELAY;
 
 	if(hw_decoder_name)
 	{

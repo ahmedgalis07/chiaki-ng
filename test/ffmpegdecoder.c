@@ -167,6 +167,7 @@ static MunitResult test_hw_decoder_init_falls_back_to_software(const MunitParame
 	munit_assert_int(chiaki_ffmpeg_decoder_init(&decoder, NULL, CHIAKI_CODEC_H264, 60,
 			"invalid-hw-device", NULL, NULL, NULL), ==, CHIAKI_ERR_SUCCESS);
 	munit_assert_int(chiaki_ffmpeg_decoder_get_pixel_format(&decoder), ==, AV_PIX_FMT_YUV420P);
+	munit_assert_int(decoder.codec_context->flags & AV_CODEC_FLAG_LOW_DELAY, !=, 0);
 	chiaki_ffmpeg_decoder_fini(&decoder);
 	return MUNIT_OK;
 }
